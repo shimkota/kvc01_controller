@@ -10,6 +10,7 @@ from rclpy.node import Node
 
 from geometry_msgs.msg import Twist, TransformStamped
 from nav_msgs.msg import Odometry
+from std_srvs.srv import Trigger
 from tf2_ros import TransformBroadcaster
 
 import serial
@@ -73,6 +74,17 @@ def yaw_to_quaternion(yaw: float):
     return 0.0, 0.0, qz, qw
 
 
+def normalize_angle_rad(angle: float) -> float:
+    """
+    角度を -pi ～ +pi に正規化する
+    """
+    while angle > math.pi:
+        angle -= 2.0 * math.pi
+    while angle < -math.pi:
+        angle += 2.0 * math.pi
+    return angle
+
+
 class Kvc01ModbusMasterNode(Node):
     def __init__(self):
         super().__init__("kvc01_modbus_master")
@@ -99,7 +111,7 @@ class Kvc01ModbusMasterNode(Node):
         self.declare_parameter("single_driver_test_mode", False)
 
         # cmd_velが途切れた場合、PC側でも0指令に落とす
-        self.declare_parameter("cmd_timeout_sec", 0.3)
+        self.declare_parameter("cmd_timeout_sec", 1.0)
 
         # 加減速パラメータ
         # KVC01 v0.1では受信・保持のみでも可、という前提
@@ -146,6 +158,21 @@ class Kvc01ModbusMasterNode(Node):
         self.cmd_vy_mps = 0.0
         self.cmd_wz_radps = 0.0
 
+        # odom reset state
+        self.odom_lock = threading.Lock()
+
+        self.odom_offset_x_m = 0.0
+        self.odom_offset_y_m = 0.0
+        self.odom_offset_yaw_rad = 0.0
+
+        self.last_raw_x_m = 0.0
+        self.last_raw_y_m = 0.0
+        self.last_raw_yaw_rad = 0.0
+        self.has_raw_odom = False
+
+        # odom受信前にreset_odomされた場合、次回のodom受信時点で原点化する
+        self.reset_odom_pending = False
+
         # ----------------------------
         # Serial
         # ----------------------------
@@ -176,6 +203,12 @@ class Kvc01ModbusMasterNode(Node):
         )
 
         self.odom_pub = self.create_publisher(Odometry, odom_topic, 10)
+
+        self.reset_odom_srv = self.create_service(
+            Trigger,
+            "/reset_odom",
+            self.reset_odom_callback,
+        )
 
         self.tf_broadcaster = TransformBroadcaster(self) if self.publish_tf else None
 
@@ -208,6 +241,44 @@ class Kvc01ModbusMasterNode(Node):
     # ------------------------------------------------------------
     # ROS callbacks
     # ------------------------------------------------------------
+    def reset_odom_callback(self, request, response):
+        """
+        /reset_odom service
+
+        現在の生オドメトリ位置を新しい原点として保持する。
+        STM32側の積算値は変更せず、ROS側で差分をpublishする。
+        """
+        del request
+
+        with self.odom_lock:
+            if self.has_raw_odom:
+                self.odom_offset_x_m = self.last_raw_x_m
+                self.odom_offset_y_m = self.last_raw_y_m
+                self.odom_offset_yaw_rad = self.last_raw_yaw_rad
+                self.reset_odom_pending = False
+
+                response.success = True
+                response.message = (
+                    f"Odometry reset: "
+                    f"x={self.odom_offset_x_m:.3f} m, "
+                    f"y={self.odom_offset_y_m:.3f} m, "
+                    f"yaw={self.odom_offset_yaw_rad:.3f} rad"
+                )
+
+                self.get_logger().info(response.message)
+            else:
+                # まだ1回もodomを受信していない場合
+                self.reset_odom_pending = True
+
+                response.success = True
+                response.message = (
+                    "Odometry reset requested. It will be applied on next odom sample."
+                )
+
+                self.get_logger().warn(response.message)
+
+        return response
+
     def cmd_vel_callback(self, msg: Twist):
         with self.lock:
             self.last_cmd_time = time.monotonic()
@@ -233,7 +304,7 @@ class Kvc01ModbusMasterNode(Node):
             )
 
             if read_data is not None:
-                self.get_logger().info(f'read_date={read_data}')
+                # self.get_logger().info(f'read_date={read_data}')
                 self.publish_odom(read_data)
 
         except Exception as e:
@@ -438,13 +509,49 @@ class Kvc01ModbusMasterNode(Node):
         if len(read_data) != 8:
             return
 
-        x_m = read_data[0] / 1000.0
-        y_m = read_data[1] / 1000.0
-        yaw_rad = read_data[2] / 1000000.0
+        raw_x_m = read_data[0] / 1000.0
+        raw_y_m = read_data[1] / 1000.0
+        raw_yaw_rad = read_data[2] / 1000000.0
 
         vx_mps = read_data[5] / 1000.0
         wz_radps = read_data[6] / 1000000.0
         vy_mps = read_data[7] / 1000.0
+
+        with self.odom_lock:
+            self.last_raw_x_m = raw_x_m
+            self.last_raw_y_m = raw_y_m
+            self.last_raw_yaw_rad = raw_yaw_rad
+            self.has_raw_odom = True
+
+            if self.reset_odom_pending:
+                self.odom_offset_x_m = raw_x_m
+                self.odom_offset_y_m = raw_y_m
+                self.odom_offset_yaw_rad = raw_yaw_rad
+                self.reset_odom_pending = False
+
+                self.get_logger().info(
+                    f"Pending odometry reset applied: "
+                    f"x={self.odom_offset_x_m:.3f} m, "
+                    f"y={self.odom_offset_y_m:.3f} m, "
+                    f"yaw={self.odom_offset_yaw_rad:.3f} rad"
+                )
+
+            offset_x_m = self.odom_offset_x_m
+            offset_y_m = self.odom_offset_y_m
+            offset_yaw_rad = self.odom_offset_yaw_rad
+
+        # reset時点からの差分
+        dx = raw_x_m - offset_x_m
+        dy = raw_y_m - offset_y_m
+
+        # reset時点のyawを基準に、位置差分も回転補正する
+        # これにより、resetした瞬間のbase向きが新しいodom座標のx軸になる
+        cos_yaw = math.cos(-offset_yaw_rad)
+        sin_yaw = math.sin(-offset_yaw_rad)
+
+        x_m = cos_yaw * dx - sin_yaw * dy
+        y_m = sin_yaw * dx + cos_yaw * dy
+        yaw_rad = normalize_angle_rad(raw_yaw_rad - offset_yaw_rad)
 
         qx, qy, qz, qw = yaw_to_quaternion(yaw_rad)
 
