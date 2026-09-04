@@ -1,3 +1,5 @@
+import os
+from glob import glob
 from setuptools import find_packages, setup
 
 package_name = 'kvc01_controller'
@@ -10,6 +12,10 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
+        (
+            os.path.join('share', package_name, 'launch'),
+            glob('launch/*.launch.py')
+        ),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -25,6 +31,7 @@ setup(
     entry_points={
         'console_scripts': [
             'kvc01_modbus_master = kvc01_controller.kvc01_modbus_master:main',
+            'kvc01_state = kvc01_controller.kvc01_state:main',
         ],
     },
 )

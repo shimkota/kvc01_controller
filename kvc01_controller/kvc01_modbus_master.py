@@ -8,6 +8,11 @@ import time
 import rclpy
 from rclpy.node import Node
 
+from rcl_interfaces.msg import ParameterEvent, ParameterType
+from rcl_interfaces.srv import GetParameters
+from rclpy.qos import qos_profile_parameter_events
+from std_msgs.msg import Int32MultiArray
+
 from geometry_msgs.msg import Twist, TransformStamped
 from nav_msgs.msg import Odometry
 from std_srvs.srv import Trigger
@@ -158,6 +163,16 @@ class Kvc01ModbusMasterNode(Node):
         self.cmd_vy_mps = 0.0
         self.cmd_wz_radps = 0.0
 
+        # cmdvel_controller joymode
+        # True  = manual -> write[0] = 0
+        # False = auto   -> write[0] = 1
+
+        # cmdvel_controllerから取得できるまではmanual
+        self.operation_mode = 0
+
+        self.joymode_initialized = False
+        self.joymode_request_pending = False
+
         # odom reset state
         self.odom_lock = threading.Lock()
 
@@ -208,6 +223,33 @@ class Kvc01ModbusMasterNode(Node):
             Trigger,
             "/reset_odom",
             self.reset_odom_callback,
+        )
+
+        # ------------------------------------------------------------
+        # cmdvel_controller joymode
+        # ------------------------------------------------------------
+        self.joymode_param_client = self.create_client(
+            GetParameters,
+            "/cmdvel_controller/get_parameters",
+        )
+
+        self.parameter_event_sub = self.create_subscription(
+            ParameterEvent,
+            "/parameter_events",
+            self.parameter_event_callback,
+            qos_profile_parameter_events,
+        )
+
+        # 起動時のjoymode取得用
+        self.joymode_init_timer = self.create_timer(
+            1.0,
+            self.try_get_initial_joymode,
+        )
+
+        self.io_state_pub = self.create_publisher(
+            Int32MultiArray,
+            "/kvc01/io_state_raw",
+            10,
         )
 
         self.tf_broadcaster = TransformBroadcaster(self) if self.publish_tf else None
@@ -293,6 +335,108 @@ class Kvc01ModbusMasterNode(Node):
                 self.cmd_vy_mps = float(msg.linear.y)
                 self.cmd_wz_radps = float(msg.angular.z)
 
+    def set_joymode(self, joymode: bool):
+        # joymode=True  -> manual = 0
+        # joymode=False -> auto   = 1
+        new_mode = 0 if joymode else 1
+
+        if new_mode != self.operation_mode:
+            self.operation_mode = new_mode
+
+            mode_name = "MANUAL" if new_mode == 0 else "AUTO"
+
+            self.get_logger().info(
+                f"joymode={joymode} -> operation_mode={new_mode} ({mode_name})"
+            )
+
+
+    def try_get_initial_joymode(self):
+        if self.joymode_initialized:
+            return
+
+        if self.joymode_request_pending:
+            return
+
+        if not self.joymode_param_client.service_is_ready():
+            return
+
+        request = GetParameters.Request()
+        request.names = ["joymode"]
+
+        self.joymode_request_pending = True
+
+        future = self.joymode_param_client.call_async(request)
+        future.add_done_callback(self.initial_joymode_callback)
+
+
+    def initial_joymode_callback(self, future):
+        self.joymode_request_pending = False
+
+        try:
+            response = future.result()
+        except Exception as e:
+            self.get_logger().warn(
+                f"Failed to get initial joymode: {e}"
+            )
+            return
+
+        if response is None or len(response.values) != 1:
+            return
+
+        value = response.values[0]
+
+        if value.type != ParameterType.PARAMETER_BOOL:
+            self.get_logger().warn(
+                "cmdvel_controller joymode is not bool"
+            )
+            return
+
+        joymode = bool(value.bool_value)
+
+        self.set_joymode(joymode)
+
+        self.joymode_initialized = True
+        self.joymode_init_timer.cancel()
+
+        self.get_logger().info(
+            f"Initial joymode={joymode}"
+        )
+
+
+    def parameter_event_callback(self, event: ParameterEvent):
+        if event.node != "/cmdvel_controller":
+            return
+
+        parameters = (
+            list(event.new_parameters)
+            + list(event.changed_parameters)
+        )
+
+        for parameter in parameters:
+            if parameter.name != "joymode":
+                continue
+
+            if parameter.value.type != ParameterType.PARAMETER_BOOL:
+                return
+
+            joymode = bool(parameter.value.bool_value)
+
+            self.set_joymode(joymode)
+            self.joymode_initialized = True
+
+    def publish_io_state(self, read_data):
+        if len(read_data) < 10:
+            return
+
+        msg = Int32MultiArray()
+
+        msg.data = [
+            int(read_data[8]),  # stop_bumper_state
+            int(read_data[9]),  # shutdown_input
+        ]
+
+        self.io_state_pub.publish(msg)
+
     def timer_callback(self):
         vx_mps, vy_mps, wz_radps = self.get_current_command()
 
@@ -306,6 +450,7 @@ class Kvc01ModbusMasterNode(Node):
             if read_data is not None:
                 # self.get_logger().info(f'read_date={read_data}')
                 self.publish_odom(read_data)
+                self.publish_io_state(read_data)
 
         except Exception as e:
             self.get_logger().warn(f"Communication error: {e}")
@@ -404,7 +549,7 @@ class Kvc01ModbusMasterNode(Node):
 
         # Write data[0:10]
         write_values = [
-            1,              # data[0] 運転方式: 1 = 速度制御
+            self.operation_mode, # data[0] 運転モード 0 = 手動 1 = 自律
             vx_mm_s,        # data[1] 前進速度 [mm/s]
             wz_urad_s,      # data[2] 角速度 [urad/s]
             vy_mm_s,        # data[3] 横行速度 [mm/s]
@@ -417,7 +562,7 @@ class Kvc01ModbusMasterNode(Node):
         ]
 
         read_addr = 0x1340
-        read_int32_count = 8
+        read_int32_count = 10
         read_register_count = read_int32_count * 2
 
         write_addr = 0x1360
@@ -506,7 +651,7 @@ class Kvc01ModbusMasterNode(Node):
           data[6] 角速度 [urad/s]
           data[7] 横行速度 [mm/s]
         """
-        if len(read_data) != 8:
+        if len(read_data) < 8:
             return
 
         raw_x_m = read_data[0] / 1000.0
